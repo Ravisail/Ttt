@@ -1,7 +1,7 @@
 """
-AI-Powered Bank Statement Processing, Reconciliation & Tally XML Generator
-File: app.py
-Run: streamlit run app.py
+Bank Statement → Tally Voucher & XML Generator (7-Step Workflow)
+File: app.py | Run: streamlit run app.py
+Requires: pip install streamlit pandas openpyxl numpy rapidfuzz
 """
 
 import streamlit as st
@@ -16,7 +16,7 @@ import xml.etree.ElementTree as ET
 from typing import Tuple, List, Optional, Any, Dict
 
 # ==========================================
-# CONSTANTS & CONFIGURATION
+# CONSTANTS
 # ==========================================
 HEADER_SCAN_DEPTH = 40
 FUZZY_MATCH_THRESHOLD = 80
@@ -72,103 +72,100 @@ BANK_PROFILES = {
     }
 }
 
-# ==========================================
-# PAGE CONFIGURATION & CSS
-# ==========================================
-st.set_page_config(
-    page_title="AI Bank & Tally Processor",
-    page_icon="🏦",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
 
+# Keywords that identify CONTRA transactions (cash <-> bank movements)
+CONTRA_KEYWORDS = ['CASH DEPOSIT', 'CASH DEP', 'CASH WDL', 'CASH WITHDRAWAL', 'ATM WDL',
+                   'ATM CASH', 'BY SELF', '- SELF', 'SELF ', 'CHQ DEP', 'CDM ']
+# Ledger names that are cash/bank nature => their bank entries are CONTRA
+CASHBANK_LEDGER_HINTS = ['CASH', 'BANK', 'PETTY']
+
+DEFAULT_LEDGERS = {
+    'sales': 'Sales A/c',
+    'cash': 'Cash',
+    'cash_customer': 'Cash Customer',
+    'bank': 'Main Bank A/c',
+}
+
+# ==========================================
+# PAGE CONFIG & STYLE
+# ==========================================
+st.set_page_config(page_title="Bank → Tally XML Generator", page_icon="🏦",
+                   layout="wide", initial_sidebar_state="expanded")
 st.markdown("""
     <style>
-    .main-header { font-size: 2.2rem; font-weight: 700; color: #1E3A8A; margin-bottom: 0px; }
-    .sub-header { font-size: 1.1rem; color: #6B7280; margin-bottom: 20px; }
-    .step-title { font-size: 1.4rem; font-weight: 600; color: #047857; border-bottom: 2px solid #34D399; padding-bottom: 5px; margin-top: 10px; margin-bottom: 15px; }
-    .warning-panel { background-color: #FEF2F2; border-left: 4px solid #EF4444; padding: 10px; margin-bottom: 15px; }
+    .main-header { font-size: 2rem; font-weight: 700; color: #1E3A8A; }
+    .step-title { font-size: 1.35rem; font-weight: 600; color: #047857;
+                  border-bottom: 2px solid #34D399; padding-bottom: 5px; margin: 10px 0 15px 0; }
+    .helpbox { background:#EFF6FF; border-left:4px solid #3B82F6; padding:10px 14px;
+               border-radius:4px; margin-bottom:14px; font-size:0.95rem; }
     </style>
 """, unsafe_allow_html=True)
 
 # ==========================================
-# STATE MANAGEMENT
+# SESSION STATE
 # ==========================================
 def init_session():
-    """Initialize all required session state variables."""
-    if 'step_status' not in st.session_state:
-        st.session_state.step_status = {i: (i == 1) for i in range(1, 12)}
-    if 'current_step' not in st.session_state:
-        st.session_state.current_step = 1
-    if 'known_ledgers' not in st.session_state:
-        st.session_state.known_ledgers = ['Suspense Account']
-    if 'audit_log' not in st.session_state:
-        st.session_state.audit_log = []
-    if 'company_name' not in st.session_state:
-        st.session_state.company_name = "My Company"
-    if 'bank_profile' not in st.session_state:
-        st.session_state.bank_profile = "Auto-Detect"
-
-    keys = [
-        'raw_bank', 'cleaned_bank', 'ledger_map', 'base_ledger_map', 'raw_sales', 
-        'cleaned_sales', 'recon', 'adj_sales', 'adj_log', 'adj_unres', 'sv', 'rv', 'bv',
-        'xml_sv', 'xml_rv', 'xml_bv', 'dashboard_metrics'
-    ]
-    for k in keys:
+    defaults = {
+        'current_step': 1,
+        'step_status': {i: (i == 1) for i in range(1, 8)},
+        'known_ledgers': ['Suspense Account'],
+        'audit_log': [],
+        'company_name': 'My Company',
+        'bank_profile': 'Auto-Detect',
+        'ledger_names': dict(DEFAULT_LEDGERS),
+    }
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+    data_keys = ['raw_bank', 'cleaned_bank', 'ledger_map', 'base_ledger_map',
+                 'cleaned_sales', 'recon', 'adj_sales', 'adj_log', 'adj_unres',
+                 'sv', 'rv', 'bank_vouchers',
+                 'xml_sales', 'xml_receipt', 'xml_bank', 'xml_masters']
+    for k in data_keys:
         if k not in st.session_state:
             st.session_state[k] = None
 
 def log_audit(action: str):
-    """Adds an entry to the audit log with a timestamp."""
-    timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    st.session_state.audit_log.append(f"[{timestamp}] {action}")
+    st.session_state.audit_log.append(f"[{datetime.now().strftime('%H:%M:%S')}] {action}")
 
 def reset_state_from(step: int):
-    """Clear downstream state when an upstream input changes."""
-    for i in range(step + 1, 12):
+    """Clear downstream data when an earlier step's input changes."""
+    for i in range(step + 1, 8):
         st.session_state.step_status[i] = False
-
     if step <= 1:
         st.session_state.cleaned_bank = None
-    if step <= 3:
+    if step <= 2:
         st.session_state.ledger_map = None
         st.session_state.base_ledger_map = None
-    if step <= 4:
+        st.session_state.bank_vouchers = None
+    if step <= 3:
         st.session_state.cleaned_sales = None
+    if step <= 4:
         st.session_state.recon = None
-    if step <= 5:
         st.session_state.adj_sales = None
         st.session_state.adj_log = None
         st.session_state.adj_unres = None
     if step <= 6:
         st.session_state.sv = None
         st.session_state.rv = None
-        st.session_state.bv = None
-    if step <= 9:
-        st.session_state.xml_sv = None
-        st.session_state.xml_rv = None
-        st.session_state.xml_bv = None
+    st.session_state.xml_sales = None
+    st.session_state.xml_receipt = None
+    st.session_state.xml_bank = None
+    st.session_state.xml_masters = None
 
-def unlock_step(step_num: int):
-    """Enable and navigate to the next step."""
-    st.session_state.step_status[step_num] = True
-    st.session_state.current_step = step_num
+def unlock_step(n: int):
+    st.session_state.step_status[n] = True
+    st.session_state.current_step = n
     st.rerun()
 
-# Named callbacks for on_change (avoids lambda issues in widget lifecycle)
-def reset_from_1():
-    reset_state_from(1)
-
-def reset_from_3():
-    reset_state_from(3)
-
-def reset_from_4():
-    reset_state_from(4)
+def reset_from_1(): reset_state_from(1)
+def reset_from_2(): reset_state_from(2)
+def reset_from_3(): reset_state_from(3)
 
 init_session()
 
 # ==========================================
-# HELPER FUNCTIONS
+# CORE HELPERS (verified logic)
 # ==========================================
 def read_bank_file(file, profile_dict: dict) -> Tuple[pd.DataFrame, int]:
     """Reads file, dynamically detects the true header row past metadata/letterhead, and reslices."""
@@ -507,317 +504,314 @@ def smart_invoice_adjustment(sales_df: pd.DataFrame, bank_df: pd.DataFrame) -> T
     log_audit(f"Executed Smart Invoice Adjustment. Shifted {len(log)} invoices. {len(unresolvable)} days remained unresolved.")
     return adj_sales, pd.DataFrame(log), pd.DataFrame(unresolvable)
 
-def create_vouchers(adj_sales_df: pd.DataFrame, recon_df: pd.DataFrame, bank_df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Generate voucher dataframes with strict sequencing."""
-    sv = adj_sales_df.copy()
-    sv['Voucher Type'] = 'Sales'
-    sv['Voucher No'] = ['SLS-' + str(i+1) for i in range(len(sv))]
-    sv['Customer'] = sv.get('Customer Name', 'Cash Customer')
-    sv['Sales Ledger'] = 'Sales A/c'
-    sv['Narration'] = "Being goods sold vide Invoice No " + sv['Invoice Number'].astype(str)
 
-    rv = recon_df[recon_df['Difference'] > 0].copy()
-    rv['Voucher Type'] = 'Receipt'
-    rv['Voucher No'] = ['RCPT-' + str(i+1) for i in range(len(rv))]
-    rv['Cash Ledger'] = 'Cash'
-    rv['Customer Ledger'] = 'Cash Customer'
-    rv['Amount'] = rv['Difference']
-    rv['Narration'] = "Being cash sales collected for the day"
+# ==========================================
+# VOUCHER TYPE AUTO-DETECTION (Contra / Receipt / Payment)
+# ==========================================
+def detect_voucher_type(row) -> str:
+    """Auto-detect Tally voucher type for a bank statement row.
+    CONTRA  : cash deposits/withdrawals, transfers to own cash/bank ledgers
+    RECEIPT : money coming IN  (Credit) from parties
+    PAYMENT : money going OUT (Debit) to parties/expenses"""
+    narration = str(row.get('Narration', '')).upper()
+    ledger = str(row.get('Editable Ledger', '')).upper()
 
-    bv = bank_df.copy()
-    bv['Voucher No'] = ['BNK-' + str(i+1) for i in range(len(bv))]
-    bv['Voucher Type'] = bv.apply(lambda x: 'Receipt' if x['Credit'] > 0 else 'Payment', axis=1)
-    bv['Ledger'] = bv['Editable Ledger']
-    bv['Amount'] = bv['Debit'] + bv['Credit']
-    bv['Bank Ledger'] = 'Main Bank A/c'
+    if any(kw in narration for kw in CONTRA_KEYWORDS):
+        return 'Contra'
+    if any(h in ledger for h in CASHBANK_LEDGER_HINTS) and 'SUSPENSE' not in ledger:
+        return 'Contra'
+    return 'Receipt' if row.get('Credit', 0) > 0 else 'Payment'
 
-    log_audit("Vouchers generated (Sales, Receipt, Bank).")
-    return sv, rv, bv
+def build_bank_vouchers(ledger_df: pd.DataFrame) -> pd.DataFrame:
+    """Create the Tally-import format: Voucher No | Date | Voucher Type |
+    Narration | Ledger Name | Debit | Credit."""
+    bv = ledger_df.copy()
+    bv['Voucher Type'] = bv.apply(detect_voucher_type, axis=1)
+    bv['Voucher No'] = ['BNK-' + str(i + 1) for i in range(len(bv))]
+    bv = bv.rename(columns={'Editable Ledger': 'Ledger Name'})
+    return bv[['Voucher No', 'Date', 'Voucher Type', 'Narration', 'Ledger Name',
+               'Debit', 'Credit', 'DateObj']]
 
-def generate_tally_xml(voucher_df: pd.DataFrame, vch_cat: str, company_name: str) -> str:
-    """Generate highly-optimized & validated Tally XML directly into a memory buffer."""
+# ==========================================
+# TALLY XML GENERATION (one TALLYMESSAGE per voucher)
+# ==========================================
+def _xml_envelope(company_name: str):
     envelope = ET.Element("ENVELOPE")
     header = ET.SubElement(envelope, "HEADER")
     ET.SubElement(header, "TALLYREQUEST").text = "Import Data"
-
     body = ET.SubElement(envelope, "BODY")
     importdata = ET.SubElement(body, "IMPORTDATA")
     reqdesc = ET.SubElement(importdata, "REQUESTDESC")
     ET.SubElement(reqdesc, "REPORTNAME").text = "Vouchers"
     sv_node = ET.SubElement(reqdesc, "STATICVARIABLES")
     ET.SubElement(sv_node, "SVCURRENTCOMPANY").text = xml_safe(company_name)
-
     reqdata = ET.SubElement(importdata, "REQUESTDATA")
+    return envelope, reqdata
 
-    for _, row in voucher_df.iterrows():
-        # Tally Prime requires ONE TALLYMESSAGE wrapper PER voucher for reliable import
-        tallymsg = ET.SubElement(reqdata, "TALLYMESSAGE", {"xmlns:UDF": "TallyUDF"})
-        vtype = xml_safe(row.get('Voucher Type', 'Journal'))
-        voucher = ET.SubElement(tallymsg, "VOUCHER", {"VCHTYPE": vtype, "ACTION": "Create"})
+def _add_ledger_entry(voucher, ledger: str, amount: float, is_debit: bool):
+    e = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
+    ET.SubElement(e, "LEDGERNAME").text = xml_safe(ledger)
+    ET.SubElement(e, "ISDEEMEDPOSITIVE").text = "Yes" if is_debit else "No"
+    ET.SubElement(e, "AMOUNT").text = f"-{amount:.2f}" if is_debit else f"{amount:.2f}"
 
-        raw_date = row.get('DateObj')
-        date_str = raw_date.strftime('%Y%m%d') if pd.notna(raw_date) else ""
+def _new_voucher(reqdata, vtype: str, date_obj, vch_no: str, narration: str):
+    tallymsg = ET.SubElement(reqdata, "TALLYMESSAGE", {"xmlns:UDF": "TallyUDF"})
+    voucher = ET.SubElement(tallymsg, "VOUCHER", {"VCHTYPE": vtype, "ACTION": "Create"})
+    d = date_obj.strftime('%Y%m%d') if pd.notna(date_obj) else ""
+    ET.SubElement(voucher, "DATE").text = d
+    ET.SubElement(voucher, "EFFECTIVEDATE").text = d
+    ET.SubElement(voucher, "VOUCHERTYPENAME").text = vtype
+    ET.SubElement(voucher, "VOUCHERNUMBER").text = xml_safe(vch_no)
+    ET.SubElement(voucher, "NARRATION").text = xml_safe(narration)
+    return voucher
 
-        ET.SubElement(voucher, "DATE").text = date_str
-        ET.SubElement(voucher, "EFFECTIVEDATE").text = date_str
-        ET.SubElement(voucher, "VOUCHERTYPENAME").text = vtype
-        ET.SubElement(voucher, "VOUCHERNUMBER").text = xml_safe(row.get('Voucher No', row.get('Invoice Number', '')))
-        ET.SubElement(voucher, "NARRATION").text = xml_safe(row.get('Narration', ''))
-
-        if vch_cat == 'Sales':
-            party = xml_safe(row.get('Customer', 'Cash Customer'))
-            sales = xml_safe(row.get('Sales Ledger', 'Sales A/c'))
-            amt = float(row.get('Invoice Amount', 0))
-
-            ET.SubElement(voucher, "PARTYLEDGERNAME").text = party
-            e1 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-            ET.SubElement(e1, "LEDGERNAME").text = party
-            ET.SubElement(e1, "ISDEEMEDPOSITIVE").text = "Yes"
-            ET.SubElement(e1, "AMOUNT").text = f"-{amt:.2f}"
-
-            e2 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-            ET.SubElement(e2, "LEDGERNAME").text = sales
-            ET.SubElement(e2, "ISDEEMEDPOSITIVE").text = "No"
-            ET.SubElement(e2, "AMOUNT").text = f"{amt:.2f}"
-
-        elif vch_cat == 'Receipt':
-            cash = xml_safe(row.get('Cash Ledger', 'Cash'))
-            cust = xml_safe(row.get('Customer Ledger', 'Cash Customer'))
-            amt = float(row.get('Amount', 0))
-
-            ET.SubElement(voucher, "PARTYLEDGERNAME").text = cash
-            e1 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-            ET.SubElement(e1, "LEDGERNAME").text = cash
-            ET.SubElement(e1, "ISDEEMEDPOSITIVE").text = "Yes"
-            ET.SubElement(e1, "AMOUNT").text = f"-{amt:.2f}"
-
-            e2 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-            ET.SubElement(e2, "LEDGERNAME").text = cust
-            ET.SubElement(e2, "ISDEEMEDPOSITIVE").text = "No"
-            ET.SubElement(e2, "AMOUNT").text = f"{amt:.2f}"
-
-        elif vch_cat == 'Bank':
-            bank = xml_safe(row.get('Bank Ledger', 'Bank A/c'))
-            party = xml_safe(row.get('Ledger', 'Suspense Account'))
-            amt = float(row.get('Amount', 0))
-            is_receipt = row.get('Credit', 0) > 0
-
-            ET.SubElement(voucher, "PARTYLEDGERNAME").text = bank
-            if is_receipt:
-                e1 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-                ET.SubElement(e1, "LEDGERNAME").text = bank
-                ET.SubElement(e1, "ISDEEMEDPOSITIVE").text = "Yes"
-                ET.SubElement(e1, "AMOUNT").text = f"-{amt:.2f}"
-
-                e2 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-                ET.SubElement(e2, "LEDGERNAME").text = party
-                ET.SubElement(e2, "ISDEEMEDPOSITIVE").text = "No"
-                ET.SubElement(e2, "AMOUNT").text = f"{amt:.2f}"
-            else:
-                e1 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-                ET.SubElement(e1, "LEDGERNAME").text = party
-                ET.SubElement(e1, "ISDEEMEDPOSITIVE").text = "Yes"
-                ET.SubElement(e1, "AMOUNT").text = f"-{amt:.2f}"
-
-                e2 = ET.SubElement(voucher, "ALLLEDGERENTRIES.LIST")
-                ET.SubElement(e2, "LEDGERNAME").text = bank
-                ET.SubElement(e2, "ISDEEMEDPOSITIVE").text = "No"
-                ET.SubElement(e2, "AMOUNT").text = f"{amt:.2f}"
-
-    xml_io = io.BytesIO()
-    tree = ET.ElementTree(envelope)
-    tree.write(xml_io, encoding='utf-8', xml_declaration=True)
-    xml_str = xml_io.getvalue().decode('utf-8')
-
-    ET.fromstring(xml_str.encode('utf-8')) # Validation check
-    log_audit(f"Generated {vch_cat} XML successfully.")
+def _serialize(envelope) -> str:
+    buf = io.BytesIO()
+    ET.ElementTree(envelope).write(buf, encoding='utf-8', xml_declaration=True)
+    xml_str = buf.getvalue().decode('utf-8')
+    ET.fromstring(xml_str.encode('utf-8'))  # structural validation
     return xml_str
 
+def generate_sales_xml(sv: pd.DataFrame, company: str, L: dict) -> str:
+    envelope, reqdata = _xml_envelope(company)
+    for _, r in sv.iterrows():
+        v = _new_voucher(reqdata, 'Sales', r['DateObj'], r['Voucher No'], r['Narration'])
+        party = str(r.get('Customer', L['cash_customer']))
+        amt = float(r['Invoice Amount'])
+        ET.SubElement(v, "PARTYLEDGERNAME").text = xml_safe(party)
+        _add_ledger_entry(v, party, amt, is_debit=True)      # party Dr
+        _add_ledger_entry(v, L['sales'], amt, is_debit=False)  # sales Cr
+    return _serialize(envelope)
+
+def generate_receipt_xml(rv: pd.DataFrame, company: str, L: dict) -> str:
+    envelope, reqdata = _xml_envelope(company)
+    for _, r in rv.iterrows():
+        v = _new_voucher(reqdata, 'Receipt', r['DateObj'], r['Voucher No'], r['Narration'])
+        amt = float(r['Amount'])
+        ET.SubElement(v, "PARTYLEDGERNAME").text = xml_safe(L['cash'])
+        _add_ledger_entry(v, L['cash'], amt, is_debit=True)             # cash Dr
+        _add_ledger_entry(v, L['cash_customer'], amt, is_debit=False)   # customer Cr
+    return _serialize(envelope)
+
+def generate_bank_xml(bv: pd.DataFrame, company: str, L: dict) -> str:
+    """Bank statement vouchers: Receipt (Cr), Payment (Dr), Contra (cash<->bank)."""
+    envelope, reqdata = _xml_envelope(company)
+    for _, r in bv.iterrows():
+        vtype = r['Voucher Type']
+        v = _new_voucher(reqdata, vtype, r['DateObj'], r['Voucher No'], r['Narration'])
+        party = str(r['Ledger Name'])
+        bank = L['bank']
+        credit, debit = float(r['Credit']), float(r['Debit'])
+
+        if vtype == 'Contra':
+            # Money INTO bank (e.g. cash deposit): Bank Dr, Cash Cr
+            # Money OUT of bank (e.g. cash withdrawal): Cash Dr, Bank Cr
+            cash_side = party if any(h in party.upper() for h in CASHBANK_LEDGER_HINTS) else L['cash']
+            if credit > 0:
+                ET.SubElement(v, "PARTYLEDGERNAME").text = xml_safe(bank)
+                _add_ledger_entry(v, bank, credit, is_debit=True)
+                _add_ledger_entry(v, cash_side, credit, is_debit=False)
+            else:
+                ET.SubElement(v, "PARTYLEDGERNAME").text = xml_safe(cash_side)
+                _add_ledger_entry(v, cash_side, debit, is_debit=True)
+                _add_ledger_entry(v, bank, debit, is_debit=False)
+        elif vtype == 'Receipt':
+            ET.SubElement(v, "PARTYLEDGERNAME").text = xml_safe(bank)
+            _add_ledger_entry(v, bank, credit, is_debit=True)
+            _add_ledger_entry(v, party, credit, is_debit=False)
+        else:  # Payment
+            ET.SubElement(v, "PARTYLEDGERNAME").text = xml_safe(party)
+            _add_ledger_entry(v, party, debit, is_debit=True)
+            _add_ledger_entry(v, bank, debit, is_debit=False)
+    return _serialize(envelope)
+
+def generate_ledger_masters_xml(ledger_names: List[str], company: str) -> str:
+    """Create missing ledger masters so import never fails on unknown ledger."""
+    envelope = ET.Element("ENVELOPE")
+    header = ET.SubElement(envelope, "HEADER")
+    ET.SubElement(header, "TALLYREQUEST").text = "Import Data"
+    body = ET.SubElement(envelope, "BODY")
+    importdata = ET.SubElement(body, "IMPORTDATA")
+    reqdesc = ET.SubElement(importdata, "REQUESTDESC")
+    ET.SubElement(reqdesc, "REPORTNAME").text = "All Masters"
+    sv_node = ET.SubElement(reqdesc, "STATICVARIABLES")
+    ET.SubElement(sv_node, "SVCURRENTCOMPANY").text = xml_safe(company)
+    reqdata = ET.SubElement(importdata, "REQUESTDATA")
+
+    def parent_for(name: str) -> str:
+        u = name.upper()
+        if 'CASH' in u: return 'Cash-in-Hand'
+        if 'BANK' in u: return 'Bank Accounts'
+        if 'SALES' in u: return 'Sales Accounts'
+        if 'SUSPENSE' in u: return 'Suspense A/c'
+        return 'Sundry Debtors'
+
+    for name in sorted(set(ledger_names)):
+        if not name:
+            continue
+        msg = ET.SubElement(reqdata, "TALLYMESSAGE", {"xmlns:UDF": "TallyUDF"})
+        ledger = ET.SubElement(msg, "LEDGER", {"NAME": xml_safe(name), "ACTION": "Create"})
+        ET.SubElement(ledger, "NAME").text = xml_safe(name)
+        ET.SubElement(ledger, "PARENT").text = parent_for(name)
+        ET.SubElement(ledger, "OPENINGBALANCE").text = "0"
+    return _serialize(envelope)
+
+# ==========================================
+# SHARED UI: table with search & filters
+# ==========================================
 def render_table_with_filters(df: pd.DataFrame, key_prefix: str = ""):
-    """Render a dataframe with global keyword search plus structured filters
-    (date range, amount range, and categorical filters for Ledger / Voucher Type / Customer)."""
     if df is None or df.empty:
         st.info("No data available to display.")
         return
-
     kp = key_prefix or f"s{st.session_state.current_step}"
     filtered_df = df.copy()
-
     with st.expander("🔍 Search & Filters", expanded=False):
-        query = st.text_input("Keyword search (Narration / Ledger / Invoice / Voucher / any column)",
-                              key=f"q_{kp}")
+        query = st.text_input("Keyword search", key=f"q_{kp}")
         fc1, fc2, fc3 = st.columns(3)
-
-        # Date range filter
         if 'DateObj' in filtered_df.columns and filtered_df['DateObj'].notna().any():
-            dmin = filtered_df['DateObj'].min().date()
-            dmax = filtered_df['DateObj'].max().date()
+            dmin, dmax = filtered_df['DateObj'].min().date(), filtered_df['DateObj'].max().date()
             with fc1:
-                dr = st.date_input("Date range", value=(dmin, dmax),
-                                   min_value=dmin, max_value=dmax, key=f"dr_{kp}")
+                dr = st.date_input("Date range", value=(dmin, dmax), min_value=dmin,
+                                   max_value=dmax, key=f"dr_{kp}")
             if isinstance(dr, (list, tuple)) and len(dr) == 2:
-                filtered_df = filtered_df[
-                    (filtered_df['DateObj'].dt.date >= dr[0]) &
-                    (filtered_df['DateObj'].dt.date <= dr[1])
-                ]
-
-        # Amount range filter (first numeric amount-like column found)
-        amt_col = next((c for c in ['Amount', 'Invoice Amount', 'Credit', 'Debit'] if c in filtered_df.columns), None)
-        if amt_col is not None and pd.to_numeric(filtered_df[amt_col], errors='coerce').notna().any():
+                filtered_df = filtered_df[(filtered_df['DateObj'].dt.date >= dr[0]) &
+                                          (filtered_df['DateObj'].dt.date <= dr[1])]
+        amt_col = next((c for c in ['Amount', 'Invoice Amount', 'Credit', 'Debit']
+                        if c in filtered_df.columns), None)
+        if amt_col:
             vals = pd.to_numeric(filtered_df[amt_col], errors='coerce').fillna(0)
             lo, hi = float(vals.min()), float(vals.max())
             if hi > lo:
                 with fc2:
                     ar = st.slider(f"{amt_col} range", lo, hi, (lo, hi), key=f"ar_{kp}")
                 filtered_df = filtered_df[(vals >= ar[0]) & (vals <= ar[1])]
-
-        # Categorical filters
         with fc3:
-            for cat_col in ['Editable Ledger', 'Ledger', 'Voucher Type', 'Customer']:
-                if cat_col in filtered_df.columns:
-                    opts = sorted(filtered_df[cat_col].dropna().astype(str).unique().tolist())
+            for cat in ['Ledger Name', 'Editable Ledger', 'Voucher Type', 'Customer']:
+                if cat in filtered_df.columns:
+                    opts = sorted(filtered_df[cat].dropna().astype(str).unique().tolist())
                     if 1 < len(opts) <= 200:
-                        sel = st.multiselect(cat_col, opts, key=f"cat_{cat_col}_{kp}")
+                        sel = st.multiselect(cat, opts, key=f"cat_{cat}_{kp}")
                         if sel:
-                            filtered_df = filtered_df[filtered_df[cat_col].astype(str).isin(sel)]
-
+                            filtered_df = filtered_df[filtered_df[cat].astype(str).isin(sel)]
     if query:
-        mask = filtered_df.astype(str).apply(lambda x: x.str.contains(query, case=False, na=False, regex=False)).any(axis=1)
+        mask = filtered_df.astype(str).apply(
+            lambda x: x.str.contains(query, case=False, na=False, regex=False)).any(axis=1)
         filtered_df = filtered_df[mask]
-
     st.caption(f"Showing {len(filtered_df)} of {len(df)} rows")
     st.dataframe(filtered_df.drop(columns=['DateObj'], errors='ignore'), use_container_width=True)
 
 # ==========================================
-# GLOBAL DASHBOARD
+# HEADER, DASHBOARD, SIDEBAR
 # ==========================================
-st.markdown('<div class="main-header">AI Bank Reconciliation & XML Generator</div>', unsafe_allow_html=True)
+st.markdown('<div class="main-header">🏦 Bank Statement → Tally XML Generator</div>',
+            unsafe_allow_html=True)
 
-with st.expander("📊 Global Summary Dashboard", expanded=False):
+with st.expander("📊 Summary Dashboard", expanded=False):
     c1, c2, c3, c4, c5 = st.columns(5)
-    c1.metric("Bank Debit", f"₹ {st.session_state.cleaned_bank['Debit'].sum():,.2f}" if st.session_state.cleaned_bank is not None else "-")
-    c2.metric("Bank Credit", f"₹ {st.session_state.cleaned_bank['Credit'].sum():,.2f}" if st.session_state.cleaned_bank is not None else "-")
-    c3.metric("Book Sales", f"₹ {st.session_state.cleaned_sales['Invoice Amount'].sum():,.2f}" if st.session_state.cleaned_sales is not None else "-")
-
-    cash_sales = "-"
-    if st.session_state.recon is not None:
-        cash_sales = f"₹ {st.session_state.recon.loc[st.session_state.recon['Difference'] > 0, 'Difference'].sum():,.2f}"
-    c4.metric("Cash Sales", cash_sales)
-
-    suspense = (st.session_state.ledger_map['Editable Ledger'] == 'Suspense Account').sum() if st.session_state.ledger_map is not None else "-"
-    c5.metric("Suspense", suspense)
-
-    st.markdown("---")
-    d1, d2, d3, d4, d5 = st.columns(5)
-    d1.metric("Sales Vouchers", len(st.session_state.sv) if st.session_state.sv is not None else "-")
-    d2.metric("Receipt Vouchers", len(st.session_state.rv) if st.session_state.rv is not None else "-")
-    d3.metric("Bank Vouchers", len(st.session_state.bv) if st.session_state.bv is not None else "-")
-    xml_ready = sum([1 for x in [st.session_state.xml_sv, st.session_state.xml_rv, st.session_state.xml_bv] if x is not None])
-    d4.metric("XML Files", xml_ready)
+    cb = st.session_state.cleaned_bank
+    c1.metric("Bank Debit", f"₹ {cb['Debit'].sum():,.0f}" if cb is not None else "-")
+    c2.metric("Bank Credit", f"₹ {cb['Credit'].sum():,.0f}" if cb is not None else "-")
+    cs = st.session_state.cleaned_sales
+    c3.metric("Book Sales", f"₹ {cs['Invoice Amount'].sum():,.0f}" if cs is not None else "-")
+    rec = st.session_state.recon
+    c4.metric("Cash Sales", f"₹ {rec.loc[rec['Difference'] > 0, 'Difference'].sum():,.0f}"
+              if rec is not None else "-")
+    lmap = st.session_state.ledger_map
+    c5.metric("Suspense", int((lmap['Editable Ledger'] == 'Suspense Account').sum())
+              if lmap is not None else "-")
 
 with st.expander("📜 Audit Log", expanded=False):
-    if st.session_state.audit_log:
-        for entry in reversed(st.session_state.audit_log):
-            st.text(entry)
-    else:
-        st.write("No actions recorded yet.")
+    for entry in reversed(st.session_state.audit_log):
+        st.text(entry)
+    if not st.session_state.audit_log:
+        st.write("No actions yet.")
 
-st.progress(st.session_state.current_step / 11.0)
-st.markdown("---")
+st.progress(st.session_state.current_step / 7.0)
 
-# ==========================================
-# SIDEBAR NAVIGATION & SETTINGS
-# ==========================================
-st.sidebar.title("Workflow")
-steps_names = [
-    "1. Upload Bank", "2. Clean Bank", "3. Ledger Map", "4. Upload Sales", 
-    "5. Reconcile", "6. Smart Invoice Adj.", "7. Sales Vouchers", 
-    "8. Receipt Vouchers", "9. Bank Vouchers", "10. Gen Tally XML", "11. Downloads"
-]
-
-for i, name in enumerate(steps_names, 1):
-    disabled = not st.session_state.step_status[i]
-    if st.sidebar.button(name, disabled=disabled, use_container_width=True, 
+st.sidebar.title("Workflow (7 Steps)")
+STEP_NAMES = ["1. Upload Bank Statement", "2. Ledger Mapping (Tally Format)",
+              "3. Upload Book Entries", "4. Reconciliation & Date Adjustment",
+              "5. Sales Vouchers", "6. Cash Receipt Vouchers", "7. Generate Tally XML"]
+for i, name in enumerate(STEP_NAMES, 1):
+    if st.sidebar.button(name, disabled=not st.session_state.step_status[i],
+                         use_container_width=True,
                          type="primary" if st.session_state.current_step == i else "secondary"):
         st.session_state.current_step = i
         st.rerun()
 
 st.sidebar.markdown("---")
-st.sidebar.subheader("Configuration")
-st.session_state.company_name = st.sidebar.text_input("Tally Company Name", st.session_state.company_name)
+st.sidebar.subheader("⚙️ Tally Settings")
+st.session_state.company_name = st.sidebar.text_input("Tally Company Name",
+                                                      st.session_state.company_name)
+L = st.session_state.ledger_names
+L['sales'] = st.sidebar.text_input("Sales Ledger", L['sales'])
+L['cash'] = st.sidebar.text_input("Cash Ledger", L['cash'])
+L['cash_customer'] = st.sidebar.text_input("Cash Customer Ledger", L['cash_customer'])
+L['bank'] = st.sidebar.text_input("Bank Ledger", L['bank'])
 
-# ==========================================
-# WORKFLOW STEPS
-# ==========================================
 step = st.session_state.current_step
 
-# --- STEP 1 ---
+# ==========================================
+# STEP 1 — UPLOAD & CLEAN BANK STATEMENT
+# ==========================================
 if step == 1:
     st.markdown('<div class="step-title">Step 1: Upload Bank Statement</div>', unsafe_allow_html=True)
+    st.markdown('<div class="helpbox">Upload your bank statement Excel or CSV. '
+                'The app automatically finds the header row, detects columns (Date, Narration, '
+                'Debit/Credit), removes duplicates & total rows, and cleans the data.</div>',
+                unsafe_allow_html=True)
 
-    bank_profile = st.selectbox("Bank Format Profile", list(BANK_PROFILES.keys()), index=0, 
-                                help="Select specific bank format for exact mappings, or Auto-Detect for fuzzy logic.")
-    st.session_state.bank_profile = bank_profile
+    profile = st.selectbox("Bank Format", list(BANK_PROFILES.keys()),
+                           help="Choose your bank for exact matching, or leave Auto-Detect.")
+    st.session_state.bank_profile = profile
 
-    file = st.file_uploader("Upload Bank Export (.xlsx, .xls, .csv)", type=['xlsx', 'xls', 'csv'], on_change=reset_from_1)
-
+    file = st.file_uploader("Bank Statement (.xlsx / .xls / .csv)",
+                            type=['xlsx', 'xls', 'csv'], on_change=reset_from_1)
     if file:
         try:
-            profile_dict = BANK_PROFILES[bank_profile]
-            df, header_row = read_bank_file(file, profile_dict)
+            df, header_row = read_bank_file(file, BANK_PROFILES[profile])
             st.session_state.raw_bank = df
-
-            st.success(f"File ingested successfully. Auto-detected data header at row index {header_row}.")
-            log_audit(f"Uploaded Bank Statement. Profile: {bank_profile}.")
-            st.dataframe(df.head())
-
-            if st.button("Proceed to Cleaning"):
+            col_map = detect_columns(df, BANK_PROFILES[profile])
+            cleaned = clean_bank_statement(df, col_map)
+            st.success(f"✅ Statement read: header found at row {header_row}, "
+                       f"{len(cleaned)} clean transactions.")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Transactions", len(cleaned))
+            m2.metric("Total Credit (In)", f"₹ {cleaned['Credit'].sum():,.0f}")
+            m3.metric("Total Debit (Out)", f"₹ {cleaned['Debit'].sum():,.0f}")
+            render_table_with_filters(cleaned, "step1")
+            if st.button("✅ Confirm & Go to Ledger Mapping", type="primary"):
+                st.session_state.cleaned_bank = cleaned
+                log_audit(f"Bank statement loaded: {len(cleaned)} rows.")
                 unlock_step(2)
         except Exception as e:
-            st.error(f"Failed to read file: {str(e)}")
+            st.error(f"Could not process file: {e}")
 
-# --- STEP 2 ---
+# ==========================================
+# STEP 2 — LEDGER MAPPING (TALLY FORMAT)
+# ==========================================
 elif step == 2:
-    st.markdown('<div class="step-title">Step 2: Clean Bank Statement</div>', unsafe_allow_html=True)
-    if st.session_state.raw_bank is not None:
-        try:
-            with st.spinner("Applying AI heuristics & deduplication..."):
-                profile_dict = BANK_PROFILES.get(st.session_state.get('bank_profile', "Auto-Detect"), EXPECTED_COLUMNS)
-                col_map = detect_columns(st.session_state.raw_bank, profile_dict)
-                st.write("**Detected Columns:**", col_map)
+    st.markdown('<div class="step-title">Step 2: Ledger Mapping — Tally Import Format</div>',
+                unsafe_allow_html=True)
+    st.markdown('<div class="helpbox">Optionally upload old accounting data (columns: '
+                '<b>Narration</b>, <b>Ledger Name</b>) so the app learns your ledgers. '
+                'Unmatched entries become <b>Suspense Account</b> — clear them using bulk rules '
+                'or the searchable dropdown below. Voucher Type (Receipt / Payment / <b>Contra</b>) '
+                'is detected automatically.</div>', unsafe_allow_html=True)
 
-                cleaned = clean_bank_statement(st.session_state.raw_bank, col_map)
-
-                c1, c2 = st.columns(2)
-                c1.metric("Rows Cleaned", len(cleaned))
-                c2.metric("Total Deposits", f"₹ {cleaned['Credit'].sum():,.2f}")
-
-                render_table_with_filters(cleaned, key_prefix="clean_bank")
-
-                if st.button("Confirm & Proceed to Ledger Mapping"):
-                    st.session_state.cleaned_bank = cleaned
-                    unlock_step(3)
-        except Exception as e:
-            st.error(f"Cleaning Engine Failed: {str(e)}")
-
-# --- STEP 3 ---
-elif step == 3:
-    st.markdown('<div class="step-title">Step 3: Ledger Mapping</div>', unsafe_allow_html=True)
-
-    # --- 3A. Optional: learn from previous accounting data ---
-    with st.expander("📚 Learn from Previous Accounting Data (optional)", expanded=st.session_state.ledger_map is None):
-        file = st.file_uploader("Upload Previous Tally Data (Narration + Ledger Name)",
-                                type=['xlsx', 'xls', 'csv'], on_change=reset_from_3)
+    with st.expander("📚 Learn from Previous Data (optional)",
+                     expanded=st.session_state.ledger_map is None):
+        file = st.file_uploader("Previous data (Narration + Ledger Name)",
+                                type=['xlsx', 'xls', 'csv'], on_change=reset_from_2)
         col1, col2, col3 = st.columns(3)
-
         if file:
             try:
                 mdf = pd.read_csv(file) if file.name.endswith('.csv') else pd.read_excel(file)
                 if 'Narration' not in mdf.columns or 'Ledger Name' not in mdf.columns:
-                    st.error("Missing required columns: 'Narration', 'Ledger Name'")
+                    st.error("File must have columns: 'Narration' and 'Ledger Name'")
                 else:
                     with col1:
-                        if st.button("Run Fuzzy Mapping"):
+                        if st.button("🤖 Run Auto Mapping"):
                             for l in mdf['Ledger Name'].dropna().unique():
                                 if l not in st.session_state.known_ledgers:
                                     st.session_state.known_ledgers.append(l)
@@ -826,341 +820,318 @@ elif step == 3:
                             st.session_state.ledger_map = mapped
                             st.rerun()
             except Exception as e:
-                st.error(f"Fuzzy Match Failed: {str(e)}")
-
+                st.error(f"Mapping failed: {e}")
         with col2:
             if st.session_state.ledger_map is None:
-                if st.button("Skip — Start Fresh (all Suspense)"):
+                if st.button("⏭️ Skip — Start Fresh (all Suspense)"):
                     fresh = st.session_state.cleaned_bank.copy()
                     fresh['Suggested Ledger'] = 'Suspense Account'
                     fresh['Editable Ledger'] = 'Suspense Account'
                     st.session_state.base_ledger_map = fresh.copy()
                     st.session_state.ledger_map = fresh
-                    log_audit("Started ledger mapping fresh (no prior data).")
+                    log_audit("Ledger mapping started fresh.")
                     st.rerun()
-
         with col3:
             if st.session_state.base_ledger_map is not None:
-                if st.button("Reset Manual Edits"):
+                if st.button("↩️ Reset Edits"):
                     st.session_state.ledger_map = st.session_state.base_ledger_map.copy()
-                    log_audit("Reset manual ledger edits to base mapping.")
                     st.rerun()
 
     if st.session_state.ledger_map is not None:
         lm = st.session_state.ledger_map
 
-        # --- 3B. Bulk Rule Assignment: map many rows in one click ---
-        st.write("### ⚡ Bulk Assign by Rule")
-        st.caption("Type a keyword found in the narration (e.g. 'UPI SETTLEMENT', 'CASH DEPOSIT'), "
-                   "pick or type a ledger, and apply to every matching row at once.")
-
+        st.write("### ⚡ Bulk Assign (map many rows in one click)")
         b1, b2, b3, b4 = st.columns([3, 2, 3, 2])
         with b1:
-            kw = st.text_input("Narration contains", key="bulk_kw")
+            kw = st.text_input("Narration contains", key="bulk_kw",
+                               placeholder="e.g. UPI SETTLEMENT")
         with b2:
-            txn_side = st.selectbox("Side", ["Any", "Credit only", "Debit only"], key="bulk_side")
+            side = st.selectbox("Side", ["Any", "Credit only", "Debit only"], key="bulk_side")
         with b3:
-            ledger_choice = st.selectbox("Assign ledger", ["« Type new ledger »"] + st.session_state.known_ledgers,
-                                         key="bulk_ledger_sel")
-            if ledger_choice == "« Type new ledger »":
-                target_ledger = st.text_input("New ledger name", key="bulk_ledger_new").strip()
-            else:
-                target_ledger = ledger_choice
+            choice = st.selectbox("Ledger", ["« Type new ledger »"] +
+                                  sorted(st.session_state.known_ledgers), key="bulk_sel")
+            target = (st.text_input("New ledger name", key="bulk_new").strip()
+                      if choice == "« Type new ledger »" else choice)
         with b4:
-            only_suspense = st.checkbox("Only unmapped rows", value=True, key="bulk_only_susp",
-                                        help="Apply only to rows still on Suspense Account")
+            only_susp = st.checkbox("Only unmapped", value=True, key="bulk_susp")
 
         if kw:
             mask = lm['Narration'].astype(str).str.contains(kw, case=False, na=False, regex=False)
-            if txn_side == "Credit only":
-                mask &= lm['Credit'] > 0
-            elif txn_side == "Debit only":
-                mask &= lm['Debit'] > 0
-            if only_suspense:
-                mask &= lm['Editable Ledger'] == 'Suspense Account'
-
-            n_match = int(mask.sum())
-            st.info(f"**{n_match}** row(s) match this rule.")
-            if n_match > 0:
-                with st.expander("Preview matching rows"):
-                    st.dataframe(lm.loc[mask, ['Date', 'Narration', 'Debit', 'Credit', 'Editable Ledger']],
-                                 use_container_width=True)
-                if target_ledger and st.button(f"✅ Apply '{target_ledger}' to {n_match} row(s)", type="primary"):
-                    lm.loc[mask, 'Editable Ledger'] = target_ledger
-                    if target_ledger not in st.session_state.known_ledgers:
-                        st.session_state.known_ledgers.append(target_ledger)
-                    log_audit(f"Bulk-assigned '{target_ledger}' to {n_match} rows matching '{kw}' ({txn_side}).")
-                    st.rerun()
-
-        # --- 3C. Group view: one narration pattern = one decision ---
-        with st.expander("🧩 Assign by Narration Group (fastest for repeating entries)"):
-            grp = (lm.assign(_n=lm['Narration'].astype(str).str.replace(r'\d', '', regex=True).str.strip())
-                     .groupby('_n')
-                     .agg(Rows=('Narration', 'size'),
-                          Sample=('Narration', 'first'),
-                          Total_Credit=('Credit', 'sum'),
-                          Total_Debit=('Debit', 'sum'),
-                          Current=('Editable Ledger', lambda s: s.mode().iat[0] if len(s) else ''))
-                     .reset_index())
-            grp = grp.sort_values('Rows', ascending=False)
-            for _, g in grp.head(30).iterrows():
-                gc1, gc2, gc3 = st.columns([5, 3, 2])
-                gc1.write(f"**{g['Sample'][:60]}** — {g['Rows']} rows "
-                          f"(Cr ₹{g['Total_Credit']:,.0f} / Dr ₹{g['Total_Debit']:,.0f})")
-                sel_key = f"grp_sel_{hash(g['_n'])}"
-                choice = gc2.selectbox("Ledger", ["(keep: " + str(g['Current']) + ")"] + st.session_state.known_ledgers,
-                                       key=sel_key, label_visibility="collapsed")
-                if gc3.button("Apply", key=f"grp_btn_{hash(g['_n'])}"):
-                    if not choice.startswith("(keep"):
-                        gmask = lm['Narration'].astype(str).str.replace(r'\d', '', regex=True).str.strip() == g['_n']
-                        lm.loc[gmask, 'Editable Ledger'] = choice
-                        log_audit(f"Group-assigned '{choice}' to {int(gmask.sum())} rows.")
-                        st.rerun()
-
-        # --- 3D. Row-level editing: dropdown or free-text mode ---
-        st.write("### ✏️ Review & Edit Individual Rows")
-        m1, m2 = st.columns([2, 3])
-        with m1:
-            edit_mode = st.radio("Ledger column mode", ["Dropdown (existing ledgers)", "Free text (type anything)"],
-                                 horizontal=False, key="ledger_edit_mode")
-        with m2:
-            new_ledger = st.text_input("Quick-add ledger to dropdown:", key="quick_add_ledger")
-            if st.button("Add to dropdown") and new_ledger and new_ledger not in st.session_state.known_ledgers:
-                st.session_state.known_ledgers.append(new_ledger)
-                log_audit(f"Added custom ledger: {new_ledger}")
+            if side == "Credit only": mask &= lm['Credit'] > 0
+            elif side == "Debit only": mask &= lm['Debit'] > 0
+            if only_susp: mask &= lm['Editable Ledger'] == 'Suspense Account'
+            n = int(mask.sum())
+            st.info(f"**{n}** matching row(s)")
+            if n and target and st.button(f"✅ Apply '{target}' to {n} rows", type="primary"):
+                lm.loc[mask, 'Editable Ledger'] = target
+                if target not in st.session_state.known_ledgers:
+                    st.session_state.known_ledgers.append(target)
+                log_audit(f"Bulk-assigned '{target}' to {n} rows ('{kw}').")
                 st.rerun()
 
-        if edit_mode.startswith("Dropdown"):
-            ledger_col_cfg = st.column_config.SelectboxColumn(
-                "Ledger Name", options=sorted(st.session_state.known_ledgers), required=True)
+        st.write("### ✏️ Review & Edit (searchable dropdown — type to search)")
+        mode = st.radio("Edit mode", ["Dropdown (search existing)", "Free text (type anything)"],
+                        horizontal=True, key="edit_mode")
+        only_view = st.checkbox("Show only Suspense rows", key="only_susp_view")
+
+        if mode.startswith("Dropdown"):
+            cfg = st.column_config.SelectboxColumn("Ledger Name",
+                    options=sorted(st.session_state.known_ledgers), required=True)
         else:
-            ledger_col_cfg = st.column_config.TextColumn(
-                "Ledger Name", help="Type any ledger name — new names are added automatically", required=True)
+            cfg = st.column_config.TextColumn("Ledger Name", required=True)
 
-        show_only_suspense = st.checkbox("Show only Suspense rows", value=False, key="show_susp_only")
-        view_df = lm if not show_only_suspense else lm[lm['Editable Ledger'] == 'Suspense Account']
-
-        edited_df = st.data_editor(
-            view_df.drop(columns=['DateObj']),
-            column_config={"Editable Ledger": ledger_col_cfg},
-            disabled=["Date", "Narration", "RefNo", "Debit", "Credit", "Suggested Ledger"],
-            use_container_width=True, key=f"ledger_editor_{edit_mode[:4]}_{show_only_suspense}"
-        )
-
-        # Write edits back by index (works even when filtered to Suspense-only view)
-        lm.loc[edited_df.index, 'Editable Ledger'] = edited_df['Editable Ledger'].astype(str).str.strip().replace('', 'Suspense Account')
+        view = lm if not only_view else lm[lm['Editable Ledger'] == 'Suspense Account']
+        edited = st.data_editor(view.drop(columns=['DateObj']),
+                                column_config={"Editable Ledger": cfg},
+                                disabled=["Date", "Narration", "RefNo", "Debit", "Credit",
+                                          "Suggested Ledger"],
+                                use_container_width=True,
+                                key=f"editor_{mode[:4]}_{only_view}")
+        lm.loc[edited.index, 'Editable Ledger'] = (edited['Editable Ledger'].astype(str)
+                                                   .str.strip().replace('', 'Suspense Account'))
         for l in lm['Editable Ledger'].dropna().unique():
             if l and l not in st.session_state.known_ledgers:
                 st.session_state.known_ledgers.append(l)
 
-        # --- Progress metrics ---
-        total = len(lm)
-        susp = int((lm['Editable Ledger'] == 'Suspense Account').sum())
+        total, susp = len(lm), int((lm['Editable Ledger'] == 'Suspense Account').sum())
         p1, p2, p3 = st.columns(3)
         p1.metric("Mapped", total - susp)
         p2.metric("Suspense", susp)
-        p3.metric("Progress", f"{(total - susp) / total * 100:.0f}%")
+        p3.metric("Done", f"{(total - susp) / total * 100:.0f}%")
         st.progress((total - susp) / total if total else 0.0)
 
-        if st.button("Lock Mappings & Proceed", type="primary"):
-            log_audit(f"Locked Ledger Mappings. {total - susp}/{total} mapped.")
-            unlock_step(4)
+        st.write("### 🧾 Tally Import Format Preview")
+        st.caption("Voucher No | Date | Voucher Type (auto: Receipt / Payment / Contra) | "
+                   "Narration | Ledger Name | Debit | Credit")
+        bv_preview = build_bank_vouchers(lm)
+        vt_counts = bv_preview['Voucher Type'].value_counts()
+        v1, v2, v3 = st.columns(3)
+        v1.metric("Receipt", int(vt_counts.get('Receipt', 0)))
+        v2.metric("Payment", int(vt_counts.get('Payment', 0)))
+        v3.metric("Contra", int(vt_counts.get('Contra', 0)))
+        st.dataframe(bv_preview.drop(columns=['DateObj']).head(15), use_container_width=True)
 
-# --- STEP 4 ---
-elif step == 4:
-    st.markdown('<div class="step-title">Step 4: Upload Book Sales</div>', unsafe_allow_html=True)
-    file = st.file_uploader("Upload Book Sales", type=['xlsx', 'xls', 'csv'], on_change=reset_from_4)
+        if st.button("✅ Confirm Mapping & Go to Book Entries", type="primary"):
+            st.session_state.bank_vouchers = bv_preview
+            log_audit(f"Ledger mapping locked: {total - susp}/{total} mapped.")
+            unlock_step(3)
 
+# ==========================================
+# STEP 3 — UPLOAD BOOK ENTRIES
+# ==========================================
+elif step == 3:
+    st.markdown('<div class="step-title">Step 3: Upload Book Entries (Sales Register)</div>',
+                unsafe_allow_html=True)
+    st.markdown('<div class="helpbox">Upload your sales book Excel with columns: '
+                '<b>Date</b>, <b>Invoice Number</b> (unique bill no), <b>Invoice Amount</b>. '
+                'Optional: Customer Name, GST Number.</div>', unsafe_allow_html=True)
+
+    file = st.file_uploader("Book Entries (.xlsx / .xls / .csv)",
+                            type=['xlsx', 'xls', 'csv'], on_change=reset_from_3)
     if file:
         try:
             sdf = pd.read_csv(file) if file.name.endswith('.csv') else pd.read_excel(file)
             cleaned_sdf, warnings = validate_sales_data(sdf)
-
             if warnings:
-                st.markdown('<div class="warning-panel"><b>Validation Warnings Found:</b></div>', unsafe_allow_html=True)
+                st.warning("Validation notes:")
                 st.table(pd.DataFrame(warnings))
-
             if cleaned_sdf is not None:
-                st.success("Sales data validated.")
-                render_table_with_filters(cleaned_sdf, key_prefix="book_sales")
-
-                if st.button("Proceed to Reconciliation"):
+                m1, m2 = st.columns(2)
+                m1.metric("Invoices", len(cleaned_sdf))
+                m2.metric("Total Book Sales", f"₹ {cleaned_sdf['Invoice Amount'].sum():,.0f}")
+                render_table_with_filters(cleaned_sdf, "step3")
+                if st.button("✅ Go to Reconciliation", type="primary"):
                     st.session_state.cleaned_sales = cleaned_sdf
-                    unlock_step(5)
+                    log_audit(f"Book entries loaded: {len(cleaned_sdf)} invoices.")
+                    unlock_step(4)
             else:
-                st.error("Cannot proceed due to fatal errors above.")
-
+                st.error("Cannot proceed — fix the fatal errors above.")
         except Exception as e:
-            st.error(f"Sales Validation Failed: {str(e)}")
+            st.error(f"Could not read file: {e}")
 
-# --- STEP 5 ---
-elif step == 5:
-    st.markdown('<div class="step-title">Step 5: Daily Reconciliation</div>', unsafe_allow_html=True)
-    try:
-        recon = generate_reconciliation(st.session_state.cleaned_sales, st.session_state.ledger_map)
-        st.session_state.recon = recon
+# ==========================================
+# STEP 4 — RECONCILIATION & INVOICE DATE ADJUSTMENT
+# ==========================================
+elif step == 4:
+    st.markdown('<div class="step-title">Step 4: Day-wise Reconciliation & '
+                'Invoice Date Adjustment</div>', unsafe_allow_html=True)
+    st.markdown('<div class="helpbox"><b>Difference = Book Sales − Bank Collection.</b> '
+                'Positive = cash sales ✅. Negative = mismatch ❌ (UPI settles next day, so '
+                'yesterday\'s sale reaches bank today). The adjuster moves invoice dates only '
+                '±1 day — invoice number and amount NEVER change — until no day is negative.</div>',
+                unsafe_allow_html=True)
 
-        st.bar_chart(recon.set_index('Date')[['Book Sales', 'Bank Collection']])
+    bank_src = st.session_state.ledger_map
+    recon = generate_reconciliation(st.session_state.adj_sales
+                                    if st.session_state.adj_sales is not None
+                                    else st.session_state.cleaned_sales, bank_src)
+    st.session_state.recon = recon
 
-        def highlight_diff(val):
-            if val < -FLOAT_TOLERANCE:
-                return 'background-color: #FECACA'
-            elif val > FLOAT_TOLERANCE:
-                return 'background-color: #A7F3D0'
-            return ''
+    st.bar_chart(recon.set_index('Date')[['Book Sales', 'Bank Collection']])
 
-        st.dataframe(
-            recon.drop(columns=['DateObj']).style.map(highlight_diff, subset=['Difference']),
-            use_container_width=True
-        )
+    def hl(v):
+        if v < -FLOAT_TOLERANCE: return 'background-color:#FECACA'
+        if v > FLOAT_TOLERANCE: return 'background-color:#A7F3D0'
+        return ''
+    st.dataframe(recon.drop(columns=['DateObj']).style.map(hl, subset=['Difference']),
+                 use_container_width=True)
 
-        if (recon['Difference'] < -FLOAT_TOLERANCE).any():
-            st.warning("Negative differences detected. UPI settlement lag adjustment required.")
-        else:
-            st.success("Reconciliation clean. No negative days.")
-
-        if st.button("Proceed to Smart Adjustment"):
-            unlock_step(6)
-    except Exception as e:
-        st.error(f"Reconciliation Engine Failed: {str(e)}")
-
-# --- STEP 6 ---
-elif step == 6:
-    st.markdown('<div class="step-title">Step 6: Smart Invoice Date Adjustment</div>', unsafe_allow_html=True)
-    st.info("Utilizes an optimized capacity-constrained heuristic to iteratively resolve settlement lags.")
-
-    recon_now = st.session_state.recon
-    if recon_now is not None and not (recon_now['Difference'] < -FLOAT_TOLERANCE).any():
-        st.success("Reconciliation is already clean — no adjustment required.")
-        if st.button("Skip Adjustment & Proceed to Vouchers"):
+    has_neg = (recon['Difference'] < -FLOAT_TOLERANCE).any()
+    if not has_neg:
+        st.success("✅ No negative days — reconciliation is clean.")
+        if st.session_state.adj_sales is None:
             st.session_state.adj_sales = st.session_state.cleaned_sales.copy()
             st.session_state.adj_log = pd.DataFrame()
             st.session_state.adj_unres = pd.DataFrame()
-            log_audit("Skipped invoice adjustment (reconciliation already balanced).")
+    else:
+        st.warning("❌ Negative days found — run the date adjuster.")
+        if st.button("🔧 Auto-Adjust Invoice Dates (UPI T+1)", type="primary"):
+            with st.spinner("Adjusting..."):
+                adj, log, unres = smart_invoice_adjustment(st.session_state.cleaned_sales, bank_src)
+                st.session_state.adj_sales, st.session_state.adj_log, st.session_state.adj_unres = adj, log, unres
+                st.session_state.recon = generate_reconciliation(adj, bank_src)
             st.rerun()
 
-    if st.button("Execute Adjustment Algorithm"):
-        try:
-            with st.spinner("Running Optimization Engine..."):
-                adj, log, unres = smart_invoice_adjustment(st.session_state.cleaned_sales, st.session_state.ledger_map)
-                st.session_state.adj_sales = adj
-                st.session_state.adj_log = log
-                st.session_state.adj_unres = unres
-                st.session_state.recon = generate_reconciliation(adj, st.session_state.ledger_map)
-                reset_state_from(6)
-            st.success("Adjustment Loop Complete.")
-        except Exception as e:
-            st.error(f"Optimization Engine Failed: {str(e)}")
+    if st.session_state.adj_log is not None and not st.session_state.adj_log.empty:
+        with st.expander("📋 Adjusted Invoices (old date → new date)", expanded=True):
+            st.dataframe(st.session_state.adj_log, use_container_width=True)
+    if st.session_state.adj_unres is not None and not st.session_state.adj_unres.empty:
+        st.error("Some days cannot be fixed within ±1 day — check these manually:")
+        st.dataframe(st.session_state.adj_unres, use_container_width=True)
 
     if st.session_state.adj_sales is not None:
-        if st.session_state.adj_log is not None and not st.session_state.adj_log.empty:
-            with st.expander("Show Adjusted Invoices", expanded=True):
-                st.dataframe(st.session_state.adj_log, use_container_width=True)
-        if st.session_state.adj_unres is not None and not st.session_state.adj_unres.empty:
-            st.error("Some balances could not be mathematically resolved given the dataset capacity & constraints.")
-            st.dataframe(st.session_state.adj_unres, use_container_width=True)
+        if st.button("✅ Go to Sales Vouchers", type="primary"):
+            unlock_step(5)
 
-        if st.button("Proceed to Voucher Generation"):
-            sv, rv, bv = create_vouchers(st.session_state.adj_sales, st.session_state.recon, st.session_state.ledger_map)
-            st.session_state.sv, st.session_state.rv, st.session_state.bv = sv, rv, bv
-            unlock_step(7)
+# ==========================================
+# STEP 5 — SALES VOUCHERS (using adjusted dates)
+# ==========================================
+elif step == 5:
+    st.markdown('<div class="step-title">Step 5: Sales Vouchers</div>', unsafe_allow_html=True)
+    st.markdown('<div class="helpbox">One Sales voucher per invoice, using the '
+                '<b>adjusted invoice dates</b> from Step 4.</div>', unsafe_allow_html=True)
 
-# --- STEPS 7, 8, 9 ---
-elif step in [7, 8, 9]:
-    st_names = {7: "Sales Vouchers", 8: "Cash Receipt Vouchers", 9: "Bank Vouchers"}
-    st.markdown(f'<div class="step-title">Step {step}: Create {st_names[step]}</div>', unsafe_allow_html=True)
+    sv = st.session_state.adj_sales.copy()
+    sv = sv.sort_values('DateObj')
+    sv['Voucher Type'] = 'Sales'
+    sv['Voucher No'] = ['SLS-' + str(i + 1) for i in range(len(sv))]
+    sv['Customer'] = sv['Customer Name'] if 'Customer Name' in sv.columns else L['cash_customer']
+    sv['Customer'] = sv['Customer'].fillna(L['cash_customer'])
+    sv['Sales Ledger'] = L['sales']
+    sv['Narration'] = "Being goods sold vide Bill No " + sv['Invoice Number'].astype(str)
+    st.session_state.sv = sv
 
-    active_df = {7: st.session_state.sv, 8: st.session_state.rv, 9: st.session_state.bv}[step]
-    render_table_with_filters(active_df, key_prefix=f"vouchers_{step}")
+    m1, m2 = st.columns(2)
+    m1.metric("Sales Vouchers", len(sv))
+    m2.metric("Total", f"₹ {sv['Invoice Amount'].sum():,.0f}")
+    render_table_with_filters(sv[['Voucher No', 'Voucher Type', 'Date', 'Invoice Number',
+                                  'Customer', 'Sales Ledger', 'Invoice Amount', 'Narration',
+                                  'DateObj']], "step5")
+    if st.button("✅ Go to Cash Receipt Vouchers", type="primary"):
+        log_audit(f"Created {len(sv)} sales vouchers.")
+        unlock_step(6)
 
-    if st.button(f"Proceed to Step {step + 1}"):
-        unlock_step(step + 1)
+# ==========================================
+# STEP 6 — CASH RECEIPT VOUCHERS
+# ==========================================
+elif step == 6:
+    st.markdown('<div class="step-title">Step 6: Cash Receipt Vouchers</div>', unsafe_allow_html=True)
+    st.markdown('<div class="helpbox">For each day where Book Sales &gt; Bank Collection, the '
+                'difference was received in <b>cash</b>. Example: book ₹56,000, bank ₹50,000 → '
+                'Cash Receipt ₹6,000.</div>', unsafe_allow_html=True)
 
-# --- STEP 10 ---
-elif step == 10:
-    st.markdown('<div class="step-title">Step 10: Generate Tally Prime XML</div>', unsafe_allow_html=True)
+    recon = generate_reconciliation(st.session_state.adj_sales, st.session_state.ledger_map)
+    st.session_state.recon = recon
+    rv = recon[recon['Difference'] > FLOAT_TOLERANCE].copy()
+    rv['Voucher Type'] = 'Receipt'
+    rv['Voucher No'] = ['RCPT-' + str(i + 1) for i in range(len(rv))]
+    rv['Cash Ledger'] = L['cash']
+    rv['Customer Ledger'] = L['cash_customer']
+    rv['Amount'] = rv['Difference'].round(2)
+    rv['Narration'] = "Being cash sales received for " + rv['Date']
+    st.session_state.rv = rv
 
-    if st.button(f"Generate High-Performance XML for '{st.session_state.company_name}'"):
-        with st.spinner("Building and validating XML trees in memory..."):
-            try:
+    m1, m2 = st.columns(2)
+    m1.metric("Receipt Vouchers", len(rv))
+    m2.metric("Total Cash Received", f"₹ {rv['Amount'].sum():,.0f}")
+    render_table_with_filters(rv[['Voucher No', 'Voucher Type', 'Date', 'Cash Ledger',
+                                  'Customer Ledger', 'Amount', 'Narration', 'DateObj']], "step6")
+    if st.button("✅ Go to XML Generation", type="primary"):
+        log_audit(f"Created {len(rv)} cash receipt vouchers.")
+        unlock_step(7)
+
+# ==========================================
+# STEP 7 — GENERATE & DOWNLOAD TALLY XML
+# ==========================================
+elif step == 7:
+    st.markdown('<div class="step-title">Step 7: Generate Tally XML & Download</div>',
+                unsafe_allow_html=True)
+    st.markdown('<div class="helpbox">Three voucher XMLs are created — <b>Sales</b>, '
+                '<b>Cash Receipt</b>, and <b>Bank</b> (Receipt / Payment / Contra auto-detected) — '
+                'plus an optional <b>Ledger Masters</b> XML that creates any missing ledgers. '
+                'Import the Masters file FIRST in Tally, then the vouchers. '
+                '(Tally: Gateway → Import Data → Vouchers/Masters)</div>', unsafe_allow_html=True)
+
+    include_masters = st.checkbox("Also create Ledger Masters XML (recommended — import first)",
+                                  value=True)
+
+    if st.button(f"⚙️ Generate XML for '{st.session_state.company_name}'", type="primary"):
+        try:
+            with st.spinner("Building XML..."):
                 comp = st.session_state.company_name
-                st.session_state.xml_sv = generate_tally_xml(st.session_state.sv, 'Sales', comp)
-                st.session_state.xml_rv = generate_tally_xml(st.session_state.rv, 'Receipt', comp)
-                st.session_state.xml_bv = generate_tally_xml(st.session_state.bv, 'Bank', comp)
-                st.success("All XML files dynamically generated and structurally validated!")
-                unlock_step(11)
-            except ET.ParseError as e:
-                st.error(f"XML Validation Error: Malformed XML generated. Detail: {e}")
-            except Exception as e:
-                st.error(f"XML Builder Failed: {e}")
+                st.session_state.xml_sales = generate_sales_xml(st.session_state.sv, comp, L)
+                st.session_state.xml_receipt = generate_receipt_xml(st.session_state.rv, comp, L)
+                bv = build_bank_vouchers(st.session_state.ledger_map)
+                st.session_state.bank_vouchers = bv
+                st.session_state.xml_bank = generate_bank_xml(bv, comp, L)
+                if include_masters:
+                    all_ledgers = (set(bv['Ledger Name'].astype(str)) |
+                                   set(st.session_state.sv['Customer'].astype(str)) |
+                                   {L['sales'], L['cash'], L['cash_customer'], L['bank'],
+                                    'Suspense Account'})
+                    st.session_state.xml_masters = generate_ledger_masters_xml(sorted(all_ledgers), comp)
+                log_audit("All XML files generated and validated.")
+            st.success("✅ All XML files generated and structurally validated!")
+        except Exception as e:
+            st.error(f"XML generation failed: {e}")
 
-# --- STEP 11 ---
-elif step == 11:
-    st.markdown('<div class="step-title">Step 11: Downloads</div>', unsafe_allow_html=True)
-
-    def df_to_bytes(df):
-        out = io.BytesIO()
-        with pd.ExcelWriter(out, engine='openpyxl') as w:
-            df.drop(columns=['DateObj'], errors='ignore').to_excel(w, index=False)
-        return out.getvalue()
-
-    c1, c2 = st.columns(2)
-
-    with c1:
-        st.write("#### Excel Reports")
-        susp_df = None
-        if st.session_state.ledger_map is not None:
-            susp_df = st.session_state.ledger_map[
-                st.session_state.ledger_map['Editable Ledger'] == 'Suspense Account'
-            ]
-        files = {
-            "Clean_Bank.xlsx": st.session_state.cleaned_bank,
-            "Mapped_Ledgers.xlsx": st.session_state.ledger_map,
-            "Suspense_Ledger.xlsx": susp_df,
-            "Reconciliation.xlsx": st.session_state.recon,
-            "Sales_Vouchers.xlsx": st.session_state.sv,
-            "Receipt_Vouchers.xlsx": st.session_state.rv,
-            "Bank_Vouchers.xlsx": st.session_state.bv
-        }
-        if st.session_state.adj_log is not None and not st.session_state.adj_log.empty:
-            files["Invoice_Adjustments.xlsx"] = st.session_state.adj_log
-
-        for name, df in files.items():
-            if df is not None and not df.empty:
-                st.download_button(
-                    f"📥 {name}", 
-                    df_to_bytes(df), 
-                    name, 
-                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    key=f"dl_excel_{name}"
-                )
-
-    with c2:
-        st.write("#### Tally XML Files")
-        if st.session_state.xml_sv:
-            xmls = {
-                "Sales_Vouchers.xml": st.session_state.xml_sv,
-                "Receipt_Vouchers.xml": st.session_state.xml_rv,
-                "Bank_Vouchers.xml": st.session_state.xml_bv
-            }
-            for name, xml_str in xmls.items():
-                st.download_button(
-                    f"📄 {name}", 
-                    xml_str, 
-                    name, 
-                    "application/xml",
-                    key=f"dl_xml_{name}"
-                )
-
+    if st.session_state.xml_sales:
+        st.write("### 📥 Downloads")
+        d1, d2 = st.columns(2)
+        with d1:
+            st.write("**Tally XML Files** (import into Tally Prime)")
+            xmls = {}
+            if st.session_state.xml_masters:
+                xmls["1_Ledger_Masters.xml"] = st.session_state.xml_masters
+            xmls["2_Bank_Vouchers.xml"] = st.session_state.xml_bank
+            xmls["3_Sales_Vouchers.xml"] = st.session_state.xml_sales
+            xmls["4_Cash_Receipt_Vouchers.xml"] = st.session_state.xml_receipt
+            for name, xs in xmls.items():
+                st.download_button(f"📄 {name}", xs, name, "application/xml",
+                                   key=f"dl_{name}")
             zip_buf = io.BytesIO()
             with zipfile.ZipFile(zip_buf, "w") as zf:
-                for name, xml_str in xmls.items():
-                    zf.writestr(name, xml_str)
-            st.download_button(
-                "📦 Download All XMLs (ZIP)", 
-                zip_buf.getvalue(), 
-                "All_Tally_XMLs.zip", 
-                "application/zip", 
-                type="primary",
-                key="dl_xml_zip"
-            )
+                for name, xs in xmls.items():
+                    zf.writestr(name, xs)
+            st.download_button("📦 All XMLs (ZIP)", zip_buf.getvalue(),
+                               "Tally_Import_Files.zip", "application/zip", type="primary")
+        with d2:
+            st.write("**Excel Reports**")
+            def to_xlsx(df):
+                out = io.BytesIO()
+                with pd.ExcelWriter(out, engine='openpyxl') as w:
+                    df.drop(columns=['DateObj'], errors='ignore').to_excel(w, index=False)
+                return out.getvalue()
+            reports = {
+                "Clean_Bank_Statement.xlsx": st.session_state.cleaned_bank,
+                "Bank_Vouchers_TallyFormat.xlsx": st.session_state.bank_vouchers,
+                "Reconciliation.xlsx": st.session_state.recon,
+                "Invoice_Date_Adjustments.xlsx": st.session_state.adj_log,
+                "Sales_Vouchers.xlsx": st.session_state.sv,
+                "Cash_Receipt_Vouchers.xlsx": st.session_state.rv,
+            }
+            for name, df in reports.items():
+                if df is not None and not df.empty:
+                    st.download_button(f"📥 {name}", to_xlsx(df), name,
+                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        key=f"dlx_{name}")
