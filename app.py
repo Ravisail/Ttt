@@ -202,8 +202,20 @@ def read_bank_file(file, profile_dict: dict) -> Tuple[pd.DataFrame, int]:
     return df, 0
 
 def parse_date(date_series: pd.Series) -> pd.Series:
-    """Safely parse dates handling string formats and Excel serial integers with bounding safety."""
+    """Safely parse dates handling native datetimes, string formats, and Excel serial integers."""
+    # Case 1: column is already datetime (Excel files with real date cells) — use directly.
+    if pd.api.types.is_datetime64_any_dtype(date_series):
+        return pd.to_datetime(date_series, errors='coerce')
+
     res = pd.Series(index=date_series.index, dtype='datetime64[ns]')
+
+    # Guard mixed object columns: datetime/Timestamp values must never enter the
+    # numeric (Excel-serial) path — pd.to_numeric turns them into epoch nanoseconds,
+    # which overflows when interpreted as days.
+    dt_mask = date_series.apply(lambda v: isinstance(v, (pd.Timestamp, datetime)))
+    if dt_mask.any():
+        res[dt_mask] = pd.to_datetime(date_series[dt_mask], errors='coerce', format='mixed')
+        date_series = date_series.where(~dt_mask)
 
     numeric_mask = pd.to_numeric(date_series, errors='coerce').notna()
     if numeric_mask.any():
@@ -213,8 +225,9 @@ def parse_date(date_series: pd.Series) -> pd.Series:
         dates = dates.where((dates >= min_date) & (dates <= max_date), pd.NaT)
         res[numeric_mask] = dates
 
-    if (~numeric_mask).any():
-        res[~numeric_mask] = pd.to_datetime(date_series[~numeric_mask], dayfirst=True, errors='coerce')
+    str_mask = (~numeric_mask) & (~dt_mask)
+    if str_mask.any():
+        res[str_mask] = pd.to_datetime(date_series[str_mask], dayfirst=True, errors='coerce', format='mixed')
 
     return res
 
