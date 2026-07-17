@@ -803,58 +803,167 @@ elif step == 2:
 # --- STEP 3 ---
 elif step == 3:
     st.markdown('<div class="step-title">Step 3: Ledger Mapping</div>', unsafe_allow_html=True)
-    file = st.file_uploader("Upload Previous Tally Data", type=['xlsx', 'xls', 'csv'], on_change=reset_from_3)
 
-    if file:
-        try:
-            mdf = pd.read_csv(file) if file.name.endswith('.csv') else pd.read_excel(file)
-            if 'Narration' not in mdf.columns or 'Ledger Name' not in mdf.columns:
-                st.error("Missing required columns: 'Narration', 'Ledger Name'")
-            else:
-                col1, col2 = st.columns(2)
-                with col1:
-                    if st.button("Run Fuzzy Mapping"):
-                        st.session_state.known_ledgers = list(mdf['Ledger Name'].dropna().unique())
-                        if 'Suspense Account' not in st.session_state.known_ledgers:
-                            st.session_state.known_ledgers.append('Suspense Account')
+    # --- 3A. Optional: learn from previous accounting data ---
+    with st.expander("📚 Learn from Previous Accounting Data (optional)", expanded=st.session_state.ledger_map is None):
+        file = st.file_uploader("Upload Previous Tally Data (Narration + Ledger Name)",
+                                type=['xlsx', 'xls', 'csv'], on_change=reset_from_3)
+        col1, col2, col3 = st.columns(3)
 
-                        mapped = map_ledgers(st.session_state.cleaned_bank, mdf)
-                        st.session_state.base_ledger_map = mapped.copy()
-                        st.session_state.ledger_map = mapped
-
-                with col2:
-                    if st.session_state.base_ledger_map is not None:
-                        if st.button("Reset Manual Edits"):
-                            st.session_state.ledger_map = st.session_state.base_ledger_map.copy()
-                            log_audit("Reset manual ledger edits to base AI mapping.")
+        if file:
+            try:
+                mdf = pd.read_csv(file) if file.name.endswith('.csv') else pd.read_excel(file)
+                if 'Narration' not in mdf.columns or 'Ledger Name' not in mdf.columns:
+                    st.error("Missing required columns: 'Narration', 'Ledger Name'")
+                else:
+                    with col1:
+                        if st.button("Run Fuzzy Mapping"):
+                            for l in mdf['Ledger Name'].dropna().unique():
+                                if l not in st.session_state.known_ledgers:
+                                    st.session_state.known_ledgers.append(l)
+                            mapped = map_ledgers(st.session_state.cleaned_bank, mdf)
+                            st.session_state.base_ledger_map = mapped.copy()
+                            st.session_state.ledger_map = mapped
                             st.rerun()
+            except Exception as e:
+                st.error(f"Fuzzy Match Failed: {str(e)}")
 
-        except Exception as e:
-            st.error(f"Fuzzy Match Failed: {str(e)}")
+        with col2:
+            if st.session_state.ledger_map is None:
+                if st.button("Skip — Start Fresh (all Suspense)"):
+                    fresh = st.session_state.cleaned_bank.copy()
+                    fresh['Suggested Ledger'] = 'Suspense Account'
+                    fresh['Editable Ledger'] = 'Suspense Account'
+                    st.session_state.base_ledger_map = fresh.copy()
+                    st.session_state.ledger_map = fresh
+                    log_audit("Started ledger mapping fresh (no prior data).")
+                    st.rerun()
+
+        with col3:
+            if st.session_state.base_ledger_map is not None:
+                if st.button("Reset Manual Edits"):
+                    st.session_state.ledger_map = st.session_state.base_ledger_map.copy()
+                    log_audit("Reset manual ledger edits to base mapping.")
+                    st.rerun()
 
     if st.session_state.ledger_map is not None:
-        st.write("### Review Mappings")
+        lm = st.session_state.ledger_map
 
-        new_ledger = st.text_input("Add custom ledger to dropdown:")
-        if st.button("Add") and new_ledger and new_ledger not in st.session_state.known_ledgers:
-            st.session_state.known_ledgers.append(new_ledger)
-            log_audit(f"Added custom ledger: {new_ledger}")
-            st.rerun()
+        # --- 3B. Bulk Rule Assignment: map many rows in one click ---
+        st.write("### ⚡ Bulk Assign by Rule")
+        st.caption("Type a keyword found in the narration (e.g. 'UPI SETTLEMENT', 'CASH DEPOSIT'), "
+                   "pick or type a ledger, and apply to every matching row at once.")
+
+        b1, b2, b3, b4 = st.columns([3, 2, 3, 2])
+        with b1:
+            kw = st.text_input("Narration contains", key="bulk_kw")
+        with b2:
+            txn_side = st.selectbox("Side", ["Any", "Credit only", "Debit only"], key="bulk_side")
+        with b3:
+            ledger_choice = st.selectbox("Assign ledger", ["« Type new ledger »"] + st.session_state.known_ledgers,
+                                         key="bulk_ledger_sel")
+            if ledger_choice == "« Type new ledger »":
+                target_ledger = st.text_input("New ledger name", key="bulk_ledger_new").strip()
+            else:
+                target_ledger = ledger_choice
+        with b4:
+            only_suspense = st.checkbox("Only unmapped rows", value=True, key="bulk_only_susp",
+                                        help="Apply only to rows still on Suspense Account")
+
+        if kw:
+            mask = lm['Narration'].astype(str).str.contains(kw, case=False, na=False, regex=False)
+            if txn_side == "Credit only":
+                mask &= lm['Credit'] > 0
+            elif txn_side == "Debit only":
+                mask &= lm['Debit'] > 0
+            if only_suspense:
+                mask &= lm['Editable Ledger'] == 'Suspense Account'
+
+            n_match = int(mask.sum())
+            st.info(f"**{n_match}** row(s) match this rule.")
+            if n_match > 0:
+                with st.expander("Preview matching rows"):
+                    st.dataframe(lm.loc[mask, ['Date', 'Narration', 'Debit', 'Credit', 'Editable Ledger']],
+                                 use_container_width=True)
+                if target_ledger and st.button(f"✅ Apply '{target_ledger}' to {n_match} row(s)", type="primary"):
+                    lm.loc[mask, 'Editable Ledger'] = target_ledger
+                    if target_ledger not in st.session_state.known_ledgers:
+                        st.session_state.known_ledgers.append(target_ledger)
+                    log_audit(f"Bulk-assigned '{target_ledger}' to {n_match} rows matching '{kw}' ({txn_side}).")
+                    st.rerun()
+
+        # --- 3C. Group view: one narration pattern = one decision ---
+        with st.expander("🧩 Assign by Narration Group (fastest for repeating entries)"):
+            grp = (lm.assign(_n=lm['Narration'].astype(str).str.replace(r'\d', '', regex=True).str.strip())
+                     .groupby('_n')
+                     .agg(Rows=('Narration', 'size'),
+                          Sample=('Narration', 'first'),
+                          Total_Credit=('Credit', 'sum'),
+                          Total_Debit=('Debit', 'sum'),
+                          Current=('Editable Ledger', lambda s: s.mode().iat[0] if len(s) else ''))
+                     .reset_index())
+            grp = grp.sort_values('Rows', ascending=False)
+            for _, g in grp.head(30).iterrows():
+                gc1, gc2, gc3 = st.columns([5, 3, 2])
+                gc1.write(f"**{g['Sample'][:60]}** — {g['Rows']} rows "
+                          f"(Cr ₹{g['Total_Credit']:,.0f} / Dr ₹{g['Total_Debit']:,.0f})")
+                sel_key = f"grp_sel_{hash(g['_n'])}"
+                choice = gc2.selectbox("Ledger", ["(keep: " + str(g['Current']) + ")"] + st.session_state.known_ledgers,
+                                       key=sel_key, label_visibility="collapsed")
+                if gc3.button("Apply", key=f"grp_btn_{hash(g['_n'])}"):
+                    if not choice.startswith("(keep"):
+                        gmask = lm['Narration'].astype(str).str.replace(r'\d', '', regex=True).str.strip() == g['_n']
+                        lm.loc[gmask, 'Editable Ledger'] = choice
+                        log_audit(f"Group-assigned '{choice}' to {int(gmask.sum())} rows.")
+                        st.rerun()
+
+        # --- 3D. Row-level editing: dropdown or free-text mode ---
+        st.write("### ✏️ Review & Edit Individual Rows")
+        m1, m2 = st.columns([2, 3])
+        with m1:
+            edit_mode = st.radio("Ledger column mode", ["Dropdown (existing ledgers)", "Free text (type anything)"],
+                                 horizontal=False, key="ledger_edit_mode")
+        with m2:
+            new_ledger = st.text_input("Quick-add ledger to dropdown:", key="quick_add_ledger")
+            if st.button("Add to dropdown") and new_ledger and new_ledger not in st.session_state.known_ledgers:
+                st.session_state.known_ledgers.append(new_ledger)
+                log_audit(f"Added custom ledger: {new_ledger}")
+                st.rerun()
+
+        if edit_mode.startswith("Dropdown"):
+            ledger_col_cfg = st.column_config.SelectboxColumn(
+                "Ledger Name", options=sorted(st.session_state.known_ledgers), required=True)
+        else:
+            ledger_col_cfg = st.column_config.TextColumn(
+                "Ledger Name", help="Type any ledger name — new names are added automatically", required=True)
+
+        show_only_suspense = st.checkbox("Show only Suspense rows", value=False, key="show_susp_only")
+        view_df = lm if not show_only_suspense else lm[lm['Editable Ledger'] == 'Suspense Account']
 
         edited_df = st.data_editor(
-            st.session_state.ledger_map.drop(columns=['DateObj']),
-            column_config={
-                "Editable Ledger": st.column_config.SelectboxColumn(
-                    "Ledger Name", options=st.session_state.known_ledgers, required=True
-                )
-            },
+            view_df.drop(columns=['DateObj']),
+            column_config={"Editable Ledger": ledger_col_cfg},
             disabled=["Date", "Narration", "RefNo", "Debit", "Credit", "Suggested Ledger"],
-            use_container_width=True, key="ledger_editor"
+            use_container_width=True, key=f"ledger_editor_{edit_mode[:4]}_{show_only_suspense}"
         )
 
-        if st.button("Lock Mappings & Proceed"):
-            st.session_state.ledger_map['Editable Ledger'] = edited_df['Editable Ledger']
-            log_audit("Locked Ledger Mappings.")
+        # Write edits back by index (works even when filtered to Suspense-only view)
+        lm.loc[edited_df.index, 'Editable Ledger'] = edited_df['Editable Ledger'].astype(str).str.strip().replace('', 'Suspense Account')
+        for l in lm['Editable Ledger'].dropna().unique():
+            if l and l not in st.session_state.known_ledgers:
+                st.session_state.known_ledgers.append(l)
+
+        # --- Progress metrics ---
+        total = len(lm)
+        susp = int((lm['Editable Ledger'] == 'Suspense Account').sum())
+        p1, p2, p3 = st.columns(3)
+        p1.metric("Mapped", total - susp)
+        p2.metric("Suspense", susp)
+        p3.metric("Progress", f"{(total - susp) / total * 100:.0f}%")
+        st.progress((total - susp) / total if total else 0.0)
+
+        if st.button("Lock Mappings & Proceed", type="primary"):
+            log_audit(f"Locked Ledger Mappings. {total - susp}/{total} mapped.")
             unlock_step(4)
 
 # --- STEP 4 ---
